@@ -127,7 +127,7 @@ export default function App() {
   const [adForm, setAdForm] = useState({ business: '', title: '', desc: '', type: 'image', link: '', place: 'Home page banner' })
   const [adMedia, setAdMedia] = useState(null)
   const [sellPhoto, setSellPhoto] = useState(null)
-  const [form, setForm] = useState({ email: '', store: '', title: '', price: '', desc: '', category: 'Clothing', city: 'Toronto', country: '', condition: 'Used', shipping: 5, distance: 10, returns: 'No returns', offers: true, quantity: 1, specifics: '', listingType: 'For sale' })
+  const [form, setForm] = useState({ email: '', store: '', title: '', price: '', desc: '', category: 'Clothing', city: 'Toronto', country: '', condition: 'Used', shipping: 5, distance: 10, returns: 'No returns', offers: true, quantity: 1, specifics: '', listingType: 'For sale', payTypes: ['Card'] })
   const fileRef = useRef(null)
   // Real OAuth return flow (like eBay: Google -> back to ziro).
   const [oauth, setOauth] = useState(null) // {provider, phase, name, email, message}
@@ -373,9 +373,9 @@ export default function App() {
     if (needLogin()) return
     if (!form.title || !form.price || Number(form.price) <= 0) return alert('Add a title and a price over $0.')
     const price = Number(form.price)
-    const item = { id: Date.now(), title: form.title, price, rentPerDay: rentOf(price), rentDeposit: depOf(price), category: form.category, city: form.city, distanceKm: 1, condition: form.condition, seller: user ? '@' + user.name.toLowerCase().replace(/\s+/g, '_') : '@you', time: 'Just now', photo: sellPhoto || '/assets/mysterybox.jpg', group: groupOf(form.title, form.category), desc: form.desc || 'Listed on ziro.', shipping: Number(form.shipping || 0), specs: form.specifics || '', clicks: 0, seed: false, store: form.store, email: form.email, returns: form.returns, offers: form.offers, quantity: Number(form.quantity || 1), listingType: form.listingType, country: form.country }
+    const item = { id: Date.now(), title: form.title, price, rentPerDay: rentOf(price), rentDeposit: depOf(price), category: form.category, city: form.city, distanceKm: 1, condition: form.condition, seller: user ? '@' + user.name.toLowerCase().replace(/\s+/g, '_') : '@you', time: 'Just now', photo: sellPhoto || '/assets/mysterybox.jpg', group: groupOf(form.title, form.category), desc: form.desc || 'Listed on ziro.', shipping: Number(form.shipping || 0), specs: form.specifics || '', clicks: 0, seed: false, store: form.store, email: form.email, returns: form.returns, offers: form.offers, quantity: Number(form.quantity || 1), listingType: form.listingType, country: form.country, payTypes: form.payTypes }
     setUserListings(u => [item, ...u]); setShowSell(false); setSellPhoto(null)
-    setForm({ email: '', store: '', title: '', price: '', desc: '', category: 'Clothing', city: 'Toronto', country: '', condition: 'Used', shipping: 5, distance: 10, returns: 'No returns', offers: true, quantity: 1, specifics: '', listingType: 'For sale' })
+    setForm({ email: '', store: '', title: '', price: '', desc: '', category: 'Clothing', city: 'Toronto', country: '', condition: 'Used', shipping: 5, distance: 10, returns: 'No returns', offers: true, quantity: 1, specifics: '', listingType: 'For sale', payTypes: ['Card'] })
     goRoute('mine')
   }
   function saveEdit(id, title, price, desc) {
@@ -558,7 +558,7 @@ export default function App() {
           <img className="prod-photo" src={product.photo || '/assets/mysterybox.jpg'} alt={product.title} />
           <h2>{product.title}</h2><p className="price" style={{ fontSize: 24 }}>${product.price}</p>
           <p>{product.desc}</p>
-          <p className="small">{product.listingType ? `${product.listingType} · ` : ''}{product.condition} · {product.city} · {product.seller} · {product.time} · Shipping ${product.shipping} · {product.distanceKm} km away{product.clicks ? ` · ${product.clicks} views` : ''}</p>
+          <p className="small">{product.listingType ? `${product.listingType} · ` : ''}{product.condition} · {product.city} · {product.seller} · {product.time} · Shipping ${product.shipping} · {product.distanceKm} km away{product.clicks ? ` · ${product.clicks} views` : ''}{product.payTypes && product.payTypes.length ? ` · Accepts: ${product.payTypes.join(', ')}` : ''}</p>
           {product.specs && <p className="small"><b>Item specifics:</b> {product.specs}</p>}
           <button className="btn ghost" onClick={() => toggleSave(product.id)}>{saved.includes(product.id) ? '♥ Saved' : '♡ Save'}</button>{' '}
           <button className="btn ghost" onClick={() => toggleWatch(product.id)}>{watched.includes(product.id) ? '✓ Watching' : 'Watch'}</button>{' '}
@@ -678,6 +678,7 @@ export default function App() {
         <label>Description</label><textarea value={form.desc} onChange={e => setForm({ ...form, desc: e.target.value })} />
         <label>Price ($)</label><input type="number" value={form.price} onChange={e => setForm({ ...form, price: e.target.value })} />
         <p className="small" style={{ color: '#888', marginTop: 2 }}>ziro takes 10% of the price</p>
+        <label>Payment types — tick the ones you accept</label><div>{['Card', 'Apple Pay', 'Google Pay', 'PayPal'].map(t => <label key={t} style={{ display: 'inline-block', marginRight: 12 }}><input type="checkbox" checked={form.payTypes.includes(t)} onChange={() => setForm({ ...form, payTypes: form.payTypes.includes(t) ? form.payTypes.filter(x => x !== t) : [...form.payTypes, t] })} /> {t}</label>)}</div>
         <label>Category</label><select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })}>{CATEGORIES.filter(c => c !== 'All').map(c => <option key={c}>{c}</option>)}</select>
         <label>City</label><input list="sellcities" value={form.city} onChange={e => setForm({ ...form, city: e.target.value })} placeholder="Type any city in the world" /><datalist id="sellcities">{CITIES.map(c => <option key={c} value={c} />)}</datalist>
         <label>Country</label><input value={form.country} onChange={e => setForm({ ...form, country: e.target.value })} placeholder="Type any country in the world" />
