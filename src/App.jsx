@@ -42,6 +42,24 @@ function ScanIcon() {
   return <img src="/assets/snap-it.png" alt="" width="22" height="22" aria-hidden="true" style={{ display: 'block', imageRendering: 'pixelated' }} />
 }
 
+// City coordinates, so the distance shown on a listing is real: it is
+// worked out from where the person looking is, not typed in or guessed.
+// A listing whose city has no coordinates, or a visitor who does not
+// share their location, shows no distance at all — never a made-up one.
+const CITY_COORDS = {
+  'Toronto': [43.6532, -79.3832], 'Brampton': [43.6832, -79.7669],
+  'New York': [40.7128, -74.0060], 'Los Angeles': [34.0522, -118.2437],
+  'London': [51.5074, -0.1278], 'Paris': [48.8566, 2.3522],
+  'Berlin': [52.5200, 13.4050], 'Tokyo': [35.6762, 139.6503],
+  'Sydney': [-33.8688, 151.2093], 'Mumbai': [19.0760, 72.8777],
+  'Dubai': [25.2048, 55.2708]
+}
+function kmBetween(aLat, aLon, bLat, bLon) {
+  const R = 6371, dLa = (bLat - aLat) * Math.PI / 180, dLo = (bLon - aLon) * Math.PI / 180
+  const h = Math.sin(dLa / 2) ** 2 + Math.cos(aLat * Math.PI / 180) * Math.cos(bLat * Math.PI / 180) * Math.sin(dLo / 2) ** 2
+  return 2 * R * Math.asin(Math.sqrt(h))
+}
+
 function Card({ p, saved, onSave, onOpen, onWatch, watched }) {
   return (
     <div className="card">
@@ -70,7 +88,7 @@ function groupOf(title, category) {
   for (const w of GROUP_WORDS) if (t.includes(w)) return w
   return String(category || '').toLowerCase()
 }
-function matchesFilter(p, f, saved, recent) {
+function matchesFilter(p, f, saved, recent, kmOf) {
   if (!f) return true
   switch (f.kind) {
     case 'cat': return f.value === 'All' || p.category === f.value
@@ -83,7 +101,7 @@ function matchesFilter(p, f, saved, recent) {
       if (f.value === 'sports') return p.category === 'Sports'
       return true
     case 'deals': return p.price <= 25
-    case 'local': return p.price <= 25 && p.distanceKm <= 5
+    case 'local': return p.price <= 25 && (kmOf(p) == null || kmOf(p) <= 5)
     case 'rent': return true
     case 'recent': return recent.includes(p.id)
     case 'saved': return saved.includes(p.id)
@@ -122,7 +140,6 @@ export default function App() {
   const [payments, setPayments] = useState(() => loadFor('payments', [], load('ziro_user', null)))
   const [cards, setCards] = useState(() => loadFor('cards', [], load('ziro_user', null)))
   const [editId, setEditId] = useState(null)
-  const [offer, setOffer] = useState('')
   const [chatText, setChatText] = useState('')
   const [chats, setChats] = useState(() => loadFor('chats', CHATS, load('ziro_user', null)))
   const [reports, setReports] = useState(() => loadFor('reports', [], load('ziro_user', null)))
@@ -141,7 +158,10 @@ export default function App() {
   const [adForm, setAdForm] = useState({ business: '', title: '', desc: '', type: 'image', link: '', place: 'Home page banner' })
   const [adMedia, setAdMedia] = useState(null)
   const [sellPhoto, setSellPhoto] = useState(null)
-  const [form, setForm] = useState({ email: '', store: '', title: '', price: '', desc: '', category: 'Clothing', city: 'Toronto', country: '', condition: 'Used', shipping: 5, distance: 10, returns: 'No returns', offers: true, quantity: 1, specifics: '', listingType: 'For sale', payTypes: ['Card'] })
+  // Where the person looking is (their browser shares it only if they
+  // allow it). Used to work out the real distance to each listing.
+  const [viewerLoc, setViewerLoc] = useState(null)
+  const [form, setForm] = useState({ email: '', store: '', title: '', price: '', desc: '', category: 'Clothing', city: 'Toronto', country: '', condition: 'Used', delivery: 'Pickup', shipping: 5, quantity: 1, specifics: '', listingType: 'For sale', payTypes: ['Card'] })
   const fileRef = useRef(null)
   // Real OAuth return flow (like eBay: Google -> back to ziro).
   const [oauth, setOauth] = useState(null) // {provider, phase, name, email, message}
@@ -163,6 +183,17 @@ export default function App() {
     getStripeConfig()
       .then(setStripeCfg)
       .catch(() => setStripeCfg({ publishableKey: '', configured: false }))
+  }, [])
+  // Ask once for the visitor's location so distances to listings are
+  // real. If they say no, or the browser cannot tell, no distance is
+  // shown anywhere — a missing distance is honest, a guessed one is not.
+  useEffect(() => {
+    if (!('geolocation' in navigator)) return
+    navigator.geolocation.getCurrentPosition(
+      pos => setViewerLoc({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+      () => {},
+      { timeout: 8000 }
+    )
   }, [])
   // Stripe redirect return: after 3D Secure (or similar) Stripe
   // sends the buyer back to /pay?stripe_return=1&payment_intent=…
@@ -380,22 +411,36 @@ export default function App() {
   const all = useMemo(() => [...userListings, ...LISTINGS], [userListings])
   const citiesWithListings = useMemo(() => ['All cities', ...new Set([...CITIES, 'Canada', 'USA', 'United States', 'UK', 'United Kingdom', 'France', 'Germany', 'Japan', 'Australia', 'India', 'UAE', ...all.flatMap(p => [p.city, p.country]).filter(Boolean)])], [all])
   const filtered = useMemo(() => {
-    let list = all.filter(p => matchesFilter(p, browse, saved, recent) && (category === 'All' || !browse || browse.kind !== 'cat' || p.category === category) && (city === 'All cities' || p.city.toLowerCase().includes(city.toLowerCase()) || (p.country || '').toLowerCase().includes(city.toLowerCase())))
-    if (browse && browse.kind === 'cat') list = all.filter(p => matchesFilter(p, browse, saved, recent) && (city === 'All cities' || p.city.toLowerCase().includes(city.toLowerCase()) || (p.country || '').toLowerCase().includes(city.toLowerCase())))
+    let list = all.filter(p => matchesFilter(p, browse, saved, recent, kmOf) && (category === 'All' || !browse || browse.kind !== 'cat' || p.category === category) && (city === 'All cities' || p.city.toLowerCase().includes(city.toLowerCase()) || (p.country || '').toLowerCase().includes(city.toLowerCase())))
+    if (browse && browse.kind === 'cat') list = all.filter(p => matchesFilter(p, browse, saved, recent, kmOf) && (city === 'All cities' || p.city.toLowerCase().includes(city.toLowerCase()) || (p.country || '').toLowerCase().includes(city.toLowerCase())))
     if (sort === 'Price low to high') list = [...list].sort((a, b) => a.price - b.price)
     if (sort === 'Price high to low') list = [...list].sort((a, b) => b.price - a.price)
-    if (sort === 'Nearest') list = [...list].sort((a, b) => a.distanceKm - b.distanceKm)
+    if (sort === 'Nearest') list = [...list].sort((a, b) => (kmOf(a) ?? Infinity) - (kmOf(b) ?? Infinity))
     if (sort === 'Newest') list = [...list].sort((a, b) => b.id - a.id)
     return list
-  }, [all, browse, category, city, sort, saved, recent])
+  }, [all, browse, category, city, sort, saved, recent, viewerLoc])
   const bestDeals = useMemo(() => [...all].sort((a, b) => a.price - b.price).slice(0, 8), [all])
   const rentals = useMemo(() => [...all].filter(p => p.listingType !== 'For sale').sort((a, b) => a.price - b.price || b.id - a.id).slice(0, 8), [all])
-  const localDeals = useMemo(() => all.filter(p => p.price <= 25 && p.distanceKm <= 5).sort((a, b) => a.distanceKm - b.distanceKm), [all])
+  const localDeals = useMemo(() => all.filter(p => p.price <= 25 && (kmOf(p) == null || kmOf(p) <= 5)).sort((a, b) => (kmOf(a) ?? Infinity) - (kmOf(b) ?? Infinity)), [all, viewerLoc])
   const unread = notifications.filter(n => !n.read).length
 
+  // Real distance from the viewer to a listing, in whole km — or null
+  // when it cannot be worked out (no location, or an unknown city).
+  function kmOf(p) {
+    if (!viewerLoc) return null
+    const c = CITY_COORDS[p.city]
+    if (!c) return null
+    return Math.round(kmBetween(viewerLoc.lat, viewerLoc.lon, c[0], c[1]))
+  }
+
   function openProduct(p) {
-    const withClick = { ...p, clicks: (p.clicks || 0) + 1 }
-    if (p.seed) { /* seed clicks are session-only */ } else setUserListings(u => u.map(x => x.id === p.id ? withClick : x))
+    // Your own opens do not count as views — only other people looking
+    // at your listing count.
+    const isOwn = user && p.seller === '@' + user.name.toLowerCase().replace(/\s+/g, '_')
+    const withClick = isOwn ? p : { ...p, clicks: (p.clicks || 0) + 1 }
+    if (!isOwn) {
+      if (p.seed) { /* seed clicks are session-only */ } else setUserListings(u => u.map(x => x.id === p.id ? withClick : x))
+    }
     setProduct(withClick); setRentDays(3); setRoute('product')
     // Recently viewed is per signed-in user only — signed-out visitors
     // can inspect a listing, but nothing is recorded for them.
@@ -436,18 +481,21 @@ export default function App() {
     if (needLogin()) return
     if (!form.title || !form.price || Number(form.price) <= 0) return alert('Add a title and a price over $0.')
     const price = Number(form.price)
-    const item = { id: Date.now(), title: form.title, price, rentPerDay: rentOf(price), rentDeposit: depOf(price), category: form.category, city: form.city, distanceKm: 1, condition: form.condition, seller: user ? '@' + user.name.toLowerCase().replace(/\s+/g, '_') : '@you', time: 'Just now', photo: sellPhoto || '/assets/mysterybox.jpg', group: groupOf(form.title, form.category), desc: form.desc || 'Listed on ziro.', shipping: Number(form.shipping || 0), specs: form.specifics || '', clicks: 0, seed: false, store: form.store, email: form.email, returns: form.returns, offers: form.offers, quantity: Number(form.quantity || 1), listingType: form.listingType, country: form.country, payTypes: form.payTypes, stripeAccountId: stripeAcct && stripeAcct.accountId ? stripeAcct.accountId : null }
+    const item = { id: Date.now(), title: form.title, price, rentPerDay: rentOf(price), rentDeposit: depOf(price), category: form.category, city: form.city, condition: form.condition, seller: user ? '@' + user.name.toLowerCase().replace(/\s+/g, '_') : '@you', time: 'Just now', photo: sellPhoto || '/assets/mysterybox.jpg', group: groupOf(form.title, form.category), desc: form.desc || 'Listed on ziro.', delivery: form.delivery, shipping: form.delivery === 'Shipping' ? Number(form.shipping || 0) : 0, specs: form.specifics || '', clicks: 0, seed: false, store: form.store, email: form.email, quantity: Number(form.quantity || 1), listingType: form.listingType, country: form.country, payTypes: form.payTypes, stripeAccountId: stripeAcct && stripeAcct.accountId ? stripeAcct.accountId : null }
     setUserListings(u => [item, ...u]); setShowSell(false); setSellPhoto(null)
-    setForm({ email: '', store: '', title: '', price: '', desc: '', category: 'Clothing', city: 'Toronto', country: '', condition: 'Used', shipping: 5, distance: 10, returns: 'No returns', offers: true, quantity: 1, specifics: '', listingType: 'For sale', payTypes: ['Card'] })
+    setForm({ email: '', store: '', title: '', price: '', desc: '', category: 'Clothing', city: 'Toronto', country: '', condition: 'Used', delivery: 'Pickup', shipping: 5, quantity: 1, specifics: '', listingType: 'For sale', payTypes: ['Card'] })
     goRoute('mine')
   }
-  function saveEdit(id, title, price, desc) {
+  // Edit saves every field of a listing — photo, category, city,
+  // shipping and all — so a seller never has to delete and re-list
+  // just to fix one thing.
+  function saveEdit(id, patch) {
     if (needLogin()) return
     const old = userListings.find(p => p.id === id)
-    if (old && price < old.price && watched.includes(id)) {
-      setNotifications(n => [{ id: Date.now(), text: `Price drop: ${old.title} is now $${price}`, read: false }, ...n])
+    if (old && patch.price < old.price && watched.includes(id)) {
+      setNotifications(n => [{ id: Date.now(), text: `Price drop: ${old.title} is now $${patch.price}`, read: false }, ...n])
     }
-    setUserListings(u => u.map(p => p.id === id ? { ...p, title, price, desc, rentPerDay: rentOf(price), rentDeposit: depOf(price) } : p))
+    setUserListings(u => u.map(p => p.id === id ? { ...p, ...patch, rentPerDay: rentOf(patch.price), rentDeposit: depOf(patch.price), group: groupOf(patch.title, patch.category) } : p))
     setEditId(null)
   }
   function deleteListing(id) { if (needLogin()) return; if (confirm('Delete this listing?')) setUserListings(u => u.filter(p => p.id !== id)) }
@@ -606,7 +654,7 @@ export default function App() {
 
           <section>
             <div className="sec-head"><h2>Local deals near you</h2><button className="seeall" onClick={() => goBrowse({ kind: 'local', title: 'Local deals near you' })}>See all</button></div>
-            <p className="sec-sub">Listings $25 and under within 5 km of you, nearest first</p>
+            {viewerLoc ? <p className="sec-sub">Listings $25 and under within 5 km of you, nearest first</p> : <p className="sec-sub">Listings $25 and under — share your location to see how near each one is</p>}
             {localDeals.length === 0 ? <p className="empty">No local deals yet — be the first to list something!</p> : <div className="hscroll">{localDeals.map(p => <Card key={p.id} p={p} saved={saved.includes(p.id)} onSave={toggleSave} onOpen={openProduct} onWatch={toggleWatch} watched={watched.includes(p.id)} />)}</div>}
           </section>
 
@@ -632,21 +680,20 @@ export default function App() {
           <img className="prod-photo" src={product.photo || '/assets/mysterybox.jpg'} alt={product.title} />
           <h2>{product.title}</h2><p className="price" style={{ fontSize: 24 }}>${product.price}</p>
           <p>{product.desc}</p>
-          <p className="small">{product.listingType ? `${product.listingType} · ` : ''}{product.condition} · {product.city} · {product.seller} · {product.time} · Shipping ${product.shipping} · {product.distanceKm} km away{product.clicks ? ` · ${product.clicks} views` : ''}{product.payTypes && product.payTypes.length ? ` · Accepts: ${product.payTypes.join(', ')}` : ''}</p>
+          <p className="small">{product.listingType ? `${product.listingType} · ` : ''}{product.condition} · {product.city} · {product.seller} · {product.time} · {Number(product.shipping) > 0 ? `Shipping $${product.shipping}` : 'Pickup only'}{kmOf(product) != null ? ` · ${kmOf(product)} km away` : ''}{product.clicks ? ` · ${product.clicks} views` : ''}{product.payTypes && product.payTypes.length ? ` · Accepts: ${product.payTypes.join(', ')}` : ''}</p>
           {product.specs && <p className="small"><b>Item specifics:</b> {product.specs}</p>}
           <button className="btn ghost" onClick={() => toggleSave(product.id)}>{saved.includes(product.id) ? '♥ Saved' : '♡ Save'}</button>{' '}
           <button className="btn ghost" onClick={() => toggleWatch(product.id)}>{watched.includes(product.id) ? '✓ Watching' : 'Watch'}</button>{' '}
           <button className="btn ghost" onClick={() => { if (needLogin()) return; navigator.clipboard?.writeText(SITE + '/listing/' + product.id); alert('Link copied to share.') }}>Share</button>{' '}
           <button className="btn ghost" onClick={() => { if (needLogin()) return; const r = prompt('Report this listing — what is wrong? (e.g. scam, wrong item, rude seller, other)'); if (r) { setReports(x => [...x, { id: Date.now(), listing: product.title, reason: r }]); alert('Thanks. Your report was sent.') } }}>Report</button>
         </div>
-        {product.listingType === 'For sale' ? <div className="panel"><h3>For sale</h3><p>This item is for sale at ${product.price}. Make an offer below or message the seller.</p></div> : <div className="panel"><h3>Rent It</h3>
+        {product.listingType === 'For sale' ? <div className="panel"><h3>For sale</h3><p>This item is for sale at ${product.price}. Message the seller if you have a question.</p></div> : <div className="panel"><h3>Rent It</h3>
           <p>Rent it · ${product.rentPerDay}/day · Refundable deposit ${product.rentDeposit} (half the buy price)</p>
           <div className="filters">{[1, 3, 7, 14, 30].map(d => <button key={d} className={'btn ' + (rentDays === d ? '' : 'ghost')} onClick={() => setRentDays(d)}>{d} day{d > 1 ? 's' : ''}</button>)}</div>
           <p><b>Total: ${product.rentPerDay * rentDays + product.rentDeposit}</b> ({rentDays} days × ${product.rentPerDay} + ${product.rentDeposit} deposit)</p>
           <button className="btn teal" onClick={() => startCheckout({ label: `Rent: ${product.title} (${rentDays} days)`, amount: product.rentPerDay * rentDays + product.rentDeposit, kind: 'rent', listingId: product.id, sellerAccountId: product.stripeAccountId || null })}>Rent It</button>
           <p className="small">No Buy Now — Rent It is the way to get this item.</p>
         </div>}
-        {product.offers !== false && <div className="panel"><h3>Make Offer</h3><input type="number" value={offer} onChange={e => setOffer(e.target.value)} placeholder="Your offer in $" /><button className="btn" onClick={() => { if (needLogin()) return; if (offer) { alert('Offer sent to ' + product.seller); setOffer('') } }}>Send offer</button></div>}
         <div className="panel"><button className="btn" onClick={() => messageSeller(product)}>Message Seller</button></div>
         <div className="panel"><h3>Seller Reviews</h3>{(REVIEWS[sellerKey(product.seller)] || []).length === 0 ? <p>No reviews yet.</p> : (REVIEWS[sellerKey(product.seller)] || []).map((r, i) => <p key={i}>{'★'.repeat(r[1] ?? r.stars)} {r[0] ?? r.user} — {r[2] ?? r.text}</p>)}</div>
         <div className="panel"><h3>Seller Profile</h3><p>{product.seller}</p><div className="grid">{all.filter(p => p.seller === product.seller && p.id !== product.id).slice(0, 4).map(p => <Card key={p.id} p={p} saved={saved.includes(p.id)} onSave={toggleSave} onOpen={openProduct} onWatch={toggleWatch} watched={watched.includes(p.id)} />)}</div></div>
@@ -654,7 +701,7 @@ export default function App() {
 
       {route === 'saved' && <div className="wrap"><h2>Saved items</h2>{saved.length === 0 && <p>No saved items yet. Tap the heart on a listing.</p>}<div className="grid">{all.filter(p => saved.includes(p.id)).map(p => <Card key={p.id} p={p} saved onSave={toggleSave} onOpen={openProduct} onWatch={toggleWatch} watched={watched.includes(p.id)} />)}</div><h2>Watching</h2>{watched.length === 0 ? <p>Nothing watched yet. Watch a listing and you will be told if its price drops.</p> : all.filter(p => watched.includes(p.id)).map(p => <p key={p.id}><img src={p.photo} alt="" style={{ width: 40, height: 40, objectFit: 'cover', verticalAlign: 'middle' }} /> {p.title} — ${p.price}</p>)}</div>}
 
-      {route === 'mine' && <div className="wrap"><h2>Your listings</h2>{userListings.length === 0 && <p>You have not listed anything yet.</p>}{userListings.map(p => <div key={p.id} className="panel"><img src={p.photo} alt="" style={{ width: 60, height: 60, objectFit: 'cover', verticalAlign: 'middle' }} /> <b>{p.title} — ${p.price}</b>{' '}<button className="btn ghost" onClick={() => openProduct(p)}>View</button>{' '}<button className="btn ghost" onClick={() => setEditId(editId === p.id ? null : p.id)}>{editId === p.id ? 'Close edit' : 'Edit'}</button>{' '}<button className="btn ghost" onClick={() => deleteListing(p.id)}>Delete</button>{editId === p.id && <EditForm p={p} onSave={saveEdit} />}</div>)}<p className="small">Only listings you create here appear here. Use View, Edit or Delete on a listing to manage it.</p></div>}
+      {route === 'mine' && <div className="wrap"><h2>Your listings</h2>{userListings.length === 0 && <p>You have not listed anything yet.</p>}{userListings.map(p => <div key={p.id} className="panel"><img src={p.photo} alt="" style={{ width: 60, height: 60, objectFit: 'cover', verticalAlign: 'middle' }} /> <b>{p.title} — ${p.price}</b>{' '}<button className="btn ghost" onClick={() => openProduct(p)}>View</button>{' '}<button className="btn ghost" onClick={() => setEditId(editId === p.id ? null : p.id)}>{editId === p.id ? 'Close edit' : 'Edit'}</button>{' '}<button className="btn ghost" onClick={() => deleteListing(p.id)}>Delete</button>{editId === p.id && <EditForm p={p} onSave={saveEdit} onPhotoFile={onPhotoFile} />}</div>)}<p className="small">Only listings you create here appear here. Use View, Edit or Delete on a listing to manage it.</p></div>}
 
       {route === 'alerts' && <div className="wrap"><h2>Notifications</h2><button className="btn ghost" onClick={() => setNotifications(n => n.map(x => ({ ...x, read: true })))}>Mark all read</button>{' '}<button className="btn ghost" onClick={() => setNotifications([])}>Clear</button>{notifications.length === 0 && <p>No notifications yet. Watch a listing and you will be told if its price drops.</p>}{notifications.map(n => <p key={n.id}>{n.read ? '' : '● '}{n.text}</p>)}</div>}
 
@@ -771,10 +818,8 @@ export default function App() {
         <label>City</label><input list="sellcities" value={form.city} onChange={e => setForm({ ...form, city: e.target.value })} placeholder="Type any city in the world" /><datalist id="sellcities">{CITIES.map(c => <option key={c} value={c} />)}</datalist>
         <label>Country</label><input value={form.country} onChange={e => setForm({ ...form, country: e.target.value })} placeholder="Type any country in the world" />
         <label>Condition</label><select value={form.condition} onChange={e => setForm({ ...form, condition: e.target.value })}><option>New</option><option>Like New</option><option>Used</option></select>
-        <label>Shipping rate ($)</label><input type="number" value={form.shipping} onChange={e => setForm({ ...form, shipping: e.target.value })} />
-        <label>Max distance (km)</label><input type="number" value={form.distance} onChange={e => setForm({ ...form, distance: e.target.value })} />
-        <label>Returns</label><select value={form.returns} onChange={e => setForm({ ...form, returns: e.target.value })}><option>No returns</option><option>30-day returns</option><option>14-day returns</option></select>
-        <label>Offers</label><select value={form.offers ? 'on' : 'off'} onChange={e => setForm({ ...form, offers: e.target.value === 'on' })}><option value="on">Offers on</option><option value="off">Offers off</option></select>
+        <label>Pickup or shipping?</label><select value={form.delivery} onChange={e => setForm({ ...form, delivery: e.target.value })}><option>Pickup</option><option>Shipping</option></select>
+        {form.delivery === 'Shipping' && <><label>Shipping rate</label><select value={form.shipping} onChange={e => setForm({ ...form, shipping: Number(e.target.value) })}><option value={5}>$5</option><option value={10}>$10</option><option value={15}>$15</option><option value={20}>$20</option></select></>}
         <label>Quantity</label><input type="number" value={form.quantity} onChange={e => setForm({ ...form, quantity: e.target.value })} />
         <label>Item specifics</label><input value={form.specifics} onChange={e => setForm({ ...form, specifics: e.target.value })} placeholder="e.g. Size: US 10 · Colour: Black" />
         <p className="small">Tip: ziro takes 10% — price 10% higher than what you want to keep. Rent rate is worked out from your price (about 4% a day), deposit is half the price.</p>
@@ -784,7 +829,32 @@ export default function App() {
   )
 }
 
-function EditForm({ p, onSave }) {
+function EditForm({ p, onSave, onPhotoFile }) {
   const [t, setT] = useState(p.title); const [pr, setPr] = useState(p.price); const [d, setD] = useState(p.desc)
-  return <div style={{ marginTop: 10 }}><label>Title</label><input value={t} onChange={e => setT(e.target.value)} /><label>Price ($)</label><input type="number" value={pr} onChange={e => setPr(Number(e.target.value))} /><label>Description</label><input value={d} onChange={e => setD(e.target.value)} /><button className="btn" onClick={() => onSave(p.id, t, pr, d)}>Save (price drop notifies watchers)</button></div>
+  const [photo, setPhoto] = useState(p.photo)
+  const [cat, setCat] = useState(p.category); const [city, setCity] = useState(p.city); const [country, setCountry] = useState(p.country || '')
+  const [cond, setCond] = useState(p.condition); const [ship, setShip] = useState(p.shipping ?? 0)
+  const [qty, setQty] = useState(p.quantity || 1); const [lt, setLt] = useState(p.listingType || 'For sale')
+  const [pay, setPay] = useState(p.payTypes && p.payTypes.length ? p.payTypes : ['Card'])
+  const [del, setDel] = useState(p.delivery || (Number(p.shipping) > 0 ? 'Shipping' : 'Pickup'))
+  const [spec, setSpec] = useState(p.specs || '')
+  return <div style={{ marginTop: 10 }}>
+    <label>Title</label><input value={t} onChange={e => setT(e.target.value)} />
+    <label>Photo</label>
+    {photo && <img src={photo} alt="" style={{ maxWidth: '100%', maxHeight: 180, objectFit: 'contain' }} />}
+    <input type="file" accept="image/*" onChange={e => onPhotoFile(e, setPhoto)} />
+    <label>Price ($)</label><input type="number" value={pr} onChange={e => setPr(Number(e.target.value))} />
+    <label>Description</label><input value={d} onChange={e => setD(e.target.value)} />
+    <label>Category</label><select value={cat} onChange={e => setCat(e.target.value)}>{CATEGORIES.filter(c => c !== 'All').map(c => <option key={c}>{c}</option>)}</select>
+    <label>City</label><input list="editcities" value={city} onChange={e => setCity(e.target.value)} /><datalist id="editcities">{CITIES.map(c => <option key={c} value={c} />)}</datalist>
+    <label>Country</label><input value={country} onChange={e => setCountry(e.target.value)} />
+    <label>Condition</label><select value={cond} onChange={e => setCond(e.target.value)}><option>New</option><option>Like New</option><option>Used</option></select>
+    <label>Pickup or shipping?</label><select value={del} onChange={e => setDel(e.target.value)}><option>Pickup</option><option>Shipping</option></select>
+    {del === 'Shipping' && <><label>Shipping rate</label><select value={ship} onChange={e => setShip(Number(e.target.value))}><option value={5}>$5</option><option value={10}>$10</option><option value={15}>$15</option><option value={20}>$20</option></select></>}
+    <label>Quantity</label><input type="number" value={qty} onChange={e => setQty(Number(e.target.value))} />
+    <label>Sell it or rent it out?</label><select value={lt} onChange={e => setLt(e.target.value)}><option>For sale</option><option>For rent</option></select>
+    <label>Payment types</label><div>{['Card', 'Apple Pay', 'Google Pay', 'PayPal'].map(x => <label key={x} style={{ display: 'inline-block', marginRight: 12 }}><input type="checkbox" checked={pay.includes(x)} onChange={() => setPay(pay.includes(x) ? pay.filter(y => y !== x) : [...pay, x])} /> {x}</label>)}</div>
+    <label>Item specifics</label><input value={spec} onChange={e => setSpec(e.target.value)} />
+    <button className="btn" onClick={() => onSave(p.id, { title: t, price: pr, desc: d, photo, category: cat, city, country, condition: cond, delivery: del, shipping: del === 'Shipping' ? ship : 0, quantity: qty, listingType: lt, payTypes: pay, specs: spec })}>Save (price drop notifies watchers)</button>
+  </div>
 }
