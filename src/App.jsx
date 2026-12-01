@@ -1,5 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, lazy, Suspense } from 'react'
 import { LISTINGS, ADS, CHATS, REVIEWS, CITIES, CATEGORIES, SHOWCASE, FOOTER, INFO, rentOf, depOf } from './data/listings.js'
+import { getStripeConfig, checkPaymentStatus, readPendingCheckout, clearPendingCheckout } from './stripe.js'
+// Stripe.js components load lazily, so the normal site never pays
+// for them unless a real checkout or seller setup is opened.
+const StripeCheckout = lazy(() => import('./StripeCheckout.jsx'))
+const StripeOnboarding = lazy(() => import('./StripeOnboarding.jsx'))
 
 const SITE = import.meta.env.VITE_SITE_URL || 'https://ziro.site'
 // OAuth client IDs are NOT read from build-time VITE_* vars here.
@@ -121,7 +126,16 @@ export default function App() {
   const [chatText, setChatText] = useState('')
   const [chats, setChats] = useState(() => loadFor('chats', CHATS, load('ziro_user', null)))
   const [reports, setReports] = useState(() => loadFor('reports', [], load('ziro_user', null)))
-  const [checkout, setCheckout] = useState(null) // {label, amount}
+  const [checkout, setCheckout] = useState(null) // {label, amount, kind: 'rent'|'buy'|'ad', listingId?, adId?, sellerAccountId?}
+  // Stripe (test mode): stripeCfg is null while loading, then
+  // {publishableKey, configured}. No publishable key means the demo
+  // checkout stays in use and nothing breaks.
+  const [stripeCfg, setStripeCfg] = useState(null)
+  // The signed-in seller's own connected Stripe account, when they
+  // have set payouts up: {accountId}. Stored per user, like the rest.
+  const [stripeAcct, setStripeAcct] = useState(() => loadFor('stripe', null, load('ziro_user', null)))
+  const [showOnboarding, setShowOnboarding] = useState(false)
+  const [stripeError, setStripeError] = useState('')
   const [snapPhoto, setSnapPhoto] = useState(null)
   const [snapCat, setSnapCat] = useState('All')
   const [adForm, setAdForm] = useState({ business: '', title: '', desc: '', type: 'image', link: '', place: 'Home page banner' })
@@ -143,6 +157,53 @@ export default function App() {
       dead.forEach(k => localStorage.removeItem(k))
     } catch { /* ignore */ }
   }, [])
+  // Stripe (test mode): learn once whether real checkout is
+  // available. Until this answers, the demo checkout stays in use.
+  useEffect(() => {
+    getStripeConfig()
+      .then(setStripeCfg)
+      .catch(() => setStripeCfg({ publishableKey: '', configured: false }))
+  }, [])
+  // Stripe redirect return: after 3D Secure (or similar) Stripe
+  // sends the buyer back to /pay?stripe_return=1&payment_intent=…
+  // — verify with the SERVER before recording anything. A payment
+  // is only marked paid when Stripe itself says it succeeded.
+  const stripeReturnHandledRef = useRef(false)
+  useEffect(() => {
+    if (stripeReturnHandledRef.current) return
+    const params = new URLSearchParams(window.location.search)
+    const pi = params.get('payment_intent')
+    if (!params.get('stripe_return') || !pi) return
+    stripeReturnHandledRef.current = true
+    const pending = readPendingCheckout()
+    ;(async () => {
+      try {
+        const v = await checkPaymentStatus(pi)
+        if (v.paid && pending) completeStripePayment(pending, v)
+        else if (v.paid) setNotice('Paid with Stripe (test mode). No real money moved.')
+        else setNotice('That Stripe payment did not go through. Nothing was charged.')
+      } catch (e) {
+        setNotice('Could not check that Stripe payment yet — look in Recent payments, or try again.')
+      }
+      clearPendingCheckout()
+      try { window.history.replaceState({}, '', '/pay') } catch { /* ignore */ }
+      goRoute('pay')
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  // Seller onboarding return: Stripe sends the seller back to
+  // /account?stripe=done (or =retry) after the hosted flow.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('stripe') === 'done') {
+      setNotice('Stripe payouts setup finished (test mode). Your listings now pay out to you.')
+      try { window.history.replaceState({}, '', '/account') } catch { /* ignore */ }
+    } else if (params.get('stripe') === 'retry') {
+      setNotice('Stripe setup was not finished — you can try again from Your account.')
+      try { window.history.replaceState({}, '', '/account') } catch { /* ignore */ }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   // When the signed-in user changes, load THAT user's saved/watched/
   // listings/recent/chats/ads/payments — never another user's. Signed
   // out means empty lists. Declared before the save effects so the
@@ -151,7 +212,7 @@ export default function App() {
     const id = userIdOf(user)
     if (loadedForRef.current === id) return
     loadedForRef.current = id
-    if (!user) { setSaved([]); setWatched([]); setUserListings([]); setNotifications([]); setRecent([]); setPayments([]); setCards([]); setAds([]); setReports([]); setChats([]); return }
+    if (!user) { setSaved([]); setWatched([]); setUserListings([]); setNotifications([]); setRecent([]); setPayments([]); setCards([]); setAds([]); setReports([]); setChats([]); setStripeAcct(null); return }
     setSaved(loadFor('saved', [], user))
     setWatched(loadFor('watched', [], user))
     setUserListings(loadFor('mine', [], user))
@@ -162,6 +223,7 @@ export default function App() {
     setAds(loadFor('ads', ADS, user))
     setReports(loadFor('reports', [], user))
     setChats(loadFor('chats', CHATS, user))
+    setStripeAcct(loadFor('stripe', null, user))
   }, [user])
   useEffect(() => { if (user) save(perKey('saved', user), saved) }, [saved, user])
   useEffect(() => { if (user) save(perKey('watched', user), watched) }, [watched, user])
@@ -171,6 +233,7 @@ export default function App() {
   useEffect(() => save('ziro_user', user), [user])
   useEffect(() => { if (user) save(perKey('payments', user), payments) }, [payments, user])
   useEffect(() => { if (user) save(perKey('cards', user), cards) }, [cards, user])
+  useEffect(() => { if (user) save(perKey('stripe', user), stripeAcct) }, [stripeAcct, user])
   useEffect(() => { if (user) save(perKey('ads', user), ads) }, [ads, user])
   useEffect(() => { if (user) save(perKey('reports', user), reports) }, [reports, user])
   useEffect(() => { if (user) save(perKey('chats', user), chats) }, [chats, user])
@@ -343,7 +406,7 @@ export default function App() {
   // DOES something sends them to the sign-in modal instead.
   function needLogin() { if (user) return false; openSignin('signin'); return true }
   function openSell() { if (needLogin()) return; setForm(f => ({ ...f, email: user?.email || f.email })); setShowSell(true) }
-  function startCheckout(c) { if (needLogin()) return; setCheckout(c) }
+  function startCheckout(c) { if (needLogin()) return; setCheckout(c); setStripeError(''); goRoute('pay') }
   function toggleSave(id) { if (needLogin()) return; setSaved(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id]) }
   function toggleWatch(id) { if (needLogin()) return; setWatched(w => w.includes(id) ? w.filter(x => x !== id) : [...w, id]) }
   function goBrowse(f) { setBrowse(f || null); setCategory(f && f.kind === 'cat' ? f.value : 'All'); if (f && f.kind === 'deals') setSort('Price low to high'); if (f && f.kind === 'local') setSort('Nearest'); setRoute('browse'); setInfoKey(null); window.scrollTo(0, 0) }
@@ -373,7 +436,7 @@ export default function App() {
     if (needLogin()) return
     if (!form.title || !form.price || Number(form.price) <= 0) return alert('Add a title and a price over $0.')
     const price = Number(form.price)
-    const item = { id: Date.now(), title: form.title, price, rentPerDay: rentOf(price), rentDeposit: depOf(price), category: form.category, city: form.city, distanceKm: 1, condition: form.condition, seller: user ? '@' + user.name.toLowerCase().replace(/\s+/g, '_') : '@you', time: 'Just now', photo: sellPhoto || '/assets/mysterybox.jpg', group: groupOf(form.title, form.category), desc: form.desc || 'Listed on ziro.', shipping: Number(form.shipping || 0), specs: form.specifics || '', clicks: 0, seed: false, store: form.store, email: form.email, returns: form.returns, offers: form.offers, quantity: Number(form.quantity || 1), listingType: form.listingType, country: form.country, payTypes: form.payTypes }
+    const item = { id: Date.now(), title: form.title, price, rentPerDay: rentOf(price), rentDeposit: depOf(price), category: form.category, city: form.city, distanceKm: 1, condition: form.condition, seller: user ? '@' + user.name.toLowerCase().replace(/\s+/g, '_') : '@you', time: 'Just now', photo: sellPhoto || '/assets/mysterybox.jpg', group: groupOf(form.title, form.category), desc: form.desc || 'Listed on ziro.', shipping: Number(form.shipping || 0), specs: form.specifics || '', clicks: 0, seed: false, store: form.store, email: form.email, returns: form.returns, offers: form.offers, quantity: Number(form.quantity || 1), listingType: form.listingType, country: form.country, payTypes: form.payTypes, stripeAccountId: stripeAcct && stripeAcct.accountId ? stripeAcct.accountId : null }
     setUserListings(u => [item, ...u]); setShowSell(false); setSellPhoto(null)
     setForm({ email: '', store: '', title: '', price: '', desc: '', category: 'Clothing', city: 'Toronto', country: '', condition: 'Used', shipping: 5, distance: 10, returns: 'No returns', offers: true, quantity: 1, specifics: '', listingType: 'For sale', payTypes: ['Card'] })
     goRoute('mine')
@@ -406,6 +469,17 @@ export default function App() {
     setPayments(p => [{ id: Date.now(), label: checkout.label, amount: checkout.amount, date: new Date().toLocaleDateString() }, ...p])
     if (checkout.adId) setAds(a => a.map(x => x.id === checkout.adId ? { ...x, status: 'LIVE' } : x))
     setNotice('Paid (demo). No real money moved.')
+    setCheckout(null)
+  }
+  // Called ONLY after the server confirms a Stripe payment
+  // succeeded (see the redirect-return effect above). Records the
+  // payment locally and flips a paid ad to LIVE — the same two
+  // things the demo payCheckout does, but for a verified (test-mode)
+  // Stripe payment. The payment record notes how it was paid.
+  function completeStripePayment(pending, verified) {
+    setPayments(p => [{ id: Date.now(), label: pending.label, amount: pending.amount, date: new Date().toLocaleDateString(), via: 'Stripe (test)', paymentIntent: verified.id }, ...p])
+    if (pending.adId) setAds(a => a.map(x => x.id === pending.adId ? { ...x, status: 'LIVE' } : x))
+    setNotice('Paid with Stripe (test mode). No real money moved.')
     setCheckout(null)
   }
   function openSignin(mode) { setSigninMode(mode === 'create' ? 'create' : 'signin'); setOauth(null); setShowSignin(true) }
@@ -569,7 +643,7 @@ export default function App() {
           <p>Rent it · ${product.rentPerDay}/day · Refundable deposit ${product.rentDeposit} (half the buy price)</p>
           <div className="filters">{[1, 3, 7, 14, 30].map(d => <button key={d} className={'btn ' + (rentDays === d ? '' : 'ghost')} onClick={() => setRentDays(d)}>{d} day{d > 1 ? 's' : ''}</button>)}</div>
           <p><b>Total: ${product.rentPerDay * rentDays + product.rentDeposit}</b> ({rentDays} days × ${product.rentPerDay} + ${product.rentDeposit} deposit)</p>
-          <button className="btn teal" onClick={() => startCheckout({ label: `Rent: ${product.title} (${rentDays} days)`, amount: product.rentPerDay * rentDays + product.rentDeposit })}>Rent It</button>
+          <button className="btn teal" onClick={() => startCheckout({ label: `Rent: ${product.title} (${rentDays} days)`, amount: product.rentPerDay * rentDays + product.rentDeposit, kind: 'rent', listingId: product.id, sellerAccountId: product.stripeAccountId || null })}>Rent It</button>
           <p className="small">No Buy Now — Rent It is the way to get this item.</p>
         </div>}
         {product.offers !== false && <div className="panel"><h3>Make Offer</h3><input type="number" value={offer} onChange={e => setOffer(e.target.value)} placeholder="Your offer in $" /><button className="btn" onClick={() => { if (needLogin()) return; if (offer) { alert('Offer sent to ' + product.seller); setOffer('') } }}>Send offer</button></div>}
@@ -590,7 +664,7 @@ export default function App() {
 
       {route === 'ads' && <div className="wrap"><h2>Advertise</h2><p className="small">Image ad $0.99 · Video ad $2.99. Ads stay PENDING and invisible until paid, then go LIVE. Ads show only on the home page banner. Clicks are tracked — the most-clicked ads show first.</p>
         {ads.length === 0 && <p>No ads yet. Submit your first ad below.</p>}
-        {ads.map(a => <div key={a.id} className="panel"><b>{a.business}</b> — {a.title} · {a.status} · {a.clicks} clicks · ${a.price}<br />{a.status === 'PENDING' && <button className="btn" onClick={() => startCheckout({ label: `Ad: ${a.business}`, amount: a.price, adId: a.id })}>Pay ${a.price} (demo)</button>}{' '}<button className="btn ghost" onClick={() => { if (needLogin()) return; setAds(x => x.filter(y => y.id !== a.id)) }}>Delete</button></div>)}
+        {ads.map(a => <div key={a.id} className="panel"><b>{a.business}</b> — {a.title} · {a.status} · {a.clicks} clicks · ${a.price}<br />{a.status === 'PENDING' && <button className="btn" onClick={() => startCheckout({ label: `Ad: ${a.business}`, amount: a.price, adId: a.id, kind: 'ad' })}>{stripeCfg && stripeCfg.publishableKey ? `Pay $${a.price}` : `Pay $${a.price} (demo)`}</button>}{' '}<button className="btn ghost" onClick={() => { if (needLogin()) return; setAds(x => x.filter(y => y.id !== a.id)) }}>Delete</button></div>)}
         <div className="panel"><h3>Advertise yours</h3><form onSubmit={submitAd}>
           <label>Business / item name</label><input value={adForm.business} onChange={e => setAdForm({ ...adForm, business: e.target.value })} />
           <label>Ad title</label><input value={adForm.title} onChange={e => setAdForm({ ...adForm, title: e.target.value })} />
@@ -606,14 +680,28 @@ export default function App() {
         <div className="panel"><h3>Seller tips</h3><p>ziro takes 10% from every sale. Price your item 10% higher than the amount you want to keep — on a $100 sale, $10 goes to ziro and you keep $90.</p></div>
       </div>}
 
-      {route === 'pay' && <div className="wrap"><h2>Payment methods</h2><p className="small">Demo checkout — no real money moves. Only card brand, last 4 digits and expiry are stored.</p>
-        {checkout && <div className="panel"><h3>Checkout</h3><p>{checkout.label} — <b>${checkout.amount}</b></p><button className="btn teal" onClick={payCheckout}>Pay ${checkout.amount} (demo)</button>{' '}<button className="btn ghost" onClick={() => setCheckout(null)}>Cancel</button></div>}
-        <form onSubmit={addCard}><label>Name on card</label><input name="name" placeholder="Your name" /><label>Card number</label><input name="number" placeholder="Card number" /><label>Expiry</label><input name="expiry" placeholder="12/28" /><label>CVC</label><input name="cvc" placeholder="123" /><button className="btn">Add card</button></form>
-        {cards.map((c, i) => <p key={i}>{c.brand} ···· {c.last4} · Expires {c.expiry}</p>)}
-        <h2>Recent payments</h2>{payments.length === 0 ? <p>No payments yet.</p> : payments.map(p => <p key={p.id}>{p.label} — ${p.amount} · {p.date}</p>)}
+      {route === 'pay' && <div className="wrap"><h2>Payment methods</h2>
+        {stripeCfg && stripeCfg.publishableKey
+          ? <p className="small">Secure checkout through Stripe (test mode — no real money moves yet). Card details go to Stripe, never to ziro.</p>
+          : <p className="small">Demo checkout — no real money moves. Only card brand, last 4 digits and expiry are stored.</p>}
+        {checkout && (stripeCfg && stripeCfg.publishableKey
+          ? <div className="panel"><h3>Checkout</h3>{stripeError && <p>{stripeError}</p>}<Suspense fallback={<p>Loading secure checkout…</p>}><StripeCheckout checkout={checkout} onCancel={() => setCheckout(null)} onError={setStripeError} /></Suspense></div>
+          : <div className="panel"><h3>Checkout</h3><p>{checkout.label} — <b>${checkout.amount}</b></p><button className="btn teal" onClick={payCheckout}>Pay ${checkout.amount} (demo)</button>{' '}<button className="btn ghost" onClick={() => setCheckout(null)}>Cancel</button></div>)}
+        {!(stripeCfg && stripeCfg.publishableKey) && <>
+          <form onSubmit={addCard}><label>Name on card</label><input name="name" placeholder="Your name" /><label>Card number</label><input name="number" placeholder="Card number" /><label>Expiry</label><input name="expiry" placeholder="12/28" /><label>CVC</label><input name="cvc" placeholder="123" /><button className="btn">Add card</button></form>
+          {cards.map((c, i) => <p key={i}>{c.brand} ···· {c.last4} · Expires {c.expiry}</p>)}
+        </>}
+        <h2>Recent payments</h2>{payments.length === 0 ? <p>No payments yet.</p> : payments.map(p => <p key={p.id}>{p.label} — ${p.amount} · {p.date}{p.via ? ` · ${p.via}` : ''}</p>)}
       </div>}
 
-      {route === 'account' && <div className="wrap"><h2>Your account</h2>{user ? <><p><b>{user.name}</b><br />{user.email}<br />Signed in with: {user.how}<br />Status: Active</p><button className="btn ghost" onClick={() => openSignin('signin')}>Sign in with a different account</button>{' '}<button className="btn ghost" onClick={() => goRoute('mine')}>Your listings</button>{' '}<button className="btn ghost" onClick={() => goRoute('saved')}>Saved items</button>{' '}<button className="btn ghost" onClick={() => goRoute('pay')}>Payment methods</button>{' '}<button className="btn" onClick={() => { setUser(null); goRoute('home') }}>Sign out</button></> : <p>Not signed in. <button className="btn" onClick={() => openSignin('signin')}>Sign in</button></p>}</div>}
+      {route === 'account' && <div className="wrap"><h2>Your account</h2>{user ? <><p><b>{user.name}</b><br />{user.email}<br />Signed in with: {user.how}<br />Status: Active</p><button className="btn ghost" onClick={() => openSignin('signin')}>Sign in with a different account</button>{' '}<button className="btn ghost" onClick={() => goRoute('mine')}>Your listings</button>{' '}<button className="btn ghost" onClick={() => goRoute('saved')}>Saved items</button>{' '}<button className="btn ghost" onClick={() => goRoute('pay')}>Payment methods</button>{' '}<button className="btn" onClick={() => { setUser(null); goRoute('home') }}>Sign out</button>
+        <div className="panel"><h3>Seller payouts (Stripe, test mode)</h3>
+          {stripeAcct && stripeAcct.accountId
+            ? <><p className="small">Stripe connected: {stripeAcct.accountId}. Your sales split 90% to you and 10% to ziro.</p><button className="btn ghost" onClick={() => setShowOnboarding(true)}>Review your Stripe setup</button></>
+            : <><p className="small">Connect Stripe so a buyer’s payment splits to you automatically (90% you, 10% ziro). Until then, payments for your items go to ziro instead of splitting to you.</p><button className="btn" onClick={() => setShowOnboarding(true)}>Set up payouts with Stripe</button></>}
+        </div></> : <p>Not signed in. <button className="btn" onClick={() => openSignin('signin')}>Sign in</button></p>}
+        {user && showOnboarding && <Suspense fallback={<p>Loading…</p>}><StripeOnboarding email={user.email} accountId={stripeAcct && stripeAcct.accountId} onDone={(accountId) => { setStripeAcct({ accountId, onboarded: true }); setUserListings(u => u.map(p => ({ ...p, stripeAccountId: accountId }))); setShowOnboarding(false); setNotice('Stripe payouts set up (test mode). Your listings now pay out to you.') }} onCancel={() => setShowOnboarding(false)} /></Suspense>}
+      </div>}
 
       {route === 'info' && info && <div className="wrap"><p className="small">{info.tag}</p><h2>{info.t}</h2><p>{info.intro}</p>
         {(info.sections || []).map(([h, b], i) => <div key={i}><h3>{h}</h3><p>{b}</p></div>)}
